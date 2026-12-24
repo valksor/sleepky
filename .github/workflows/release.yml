@@ -1,0 +1,539 @@
+# Every push to master tests, signs and publishes a release. The release is a
+# pre-release until Apple accepts it; notarize.yml waits for that. The setup is
+# in CONTRIBUTING.md. Adapted from valksor/margrave.
+name: Release
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# One release at a time, and never cancel one that has started: two runs would
+# raise the same version.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # This job runs repository code, so it has a read-only token and no secrets.
+  build:
+    needs: [test]
+    runs-on: macos-26
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      type: ${{ steps.bump.outputs.type }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only the first line of the commit message counts. The message goes
+      # through the environment, so the shell never evaluates it.
+      - name: Raise the version
+        id: bump
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          SUBJECT=${COMMIT_MSG%%$'\n'*}
+          case $SUBJECT in
+            *"[major]"*) TYPE="major" ;;
+            *"[minor]"*) TYPE="minor" ;;
+            *) TYPE="patch" ;;
+          esac
+          VERSION=$(scripts/bump-version.sh "$TYPE")
+          {
+            echo "type=$TYPE"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      # A full re-run builds a different file for the same version. Stop before it
+      # goes to Apple: notarize.yml could otherwise take the approval of the new
+      # file for the published one. The release job checks this again.
+      - name: Stop if this version is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          PUBLISHED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -qxF "v$VERSION" <<< "$PUBLISHED"; then
+            echo "::error::v$VERSION is already published. Push a new commit to release a new version."
+            exit 1
+          fi
+
+      # The ad hoc signature from make is replaced in the sign job.
+      - name: Build the app
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          make build ARCHS="arm64 x86_64"
+          ARCHS=$(lipo -archs build/Sleepky.app/Contents/MacOS/Sleepky)
+          if [[ "$ARCHS" != "x86_64 arm64" ]]; then
+            echo "::error::The app is built for '$ARCHS', expected 'x86_64 arm64'."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          ditto -c -k --norsrc --noextattr --keepParent build/Sleepky.app "$RUNNER_TEMP/out/Sleepky-$VERSION.zip"
+
+      - name: Check that the app starts and stays open
+        run: |
+          set -euo pipefail
+          build/Sleepky.app/Contents/MacOS/Sleepky &
+          PID=$!
+          sleep 5
+          if ! kill "$PID"; then
+            echo "::error::Sleepky closed by itself within 5 seconds."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-app
+          path: ${{ runner.temp }}/out/*
+          retention-days: 1
+          if-no-files-found: error
+
+  # Writes the release notes and CHANGELOG.md from the changelog fragments. It is
+  # not part of the build job, so that Node never runs where the app is built.
+  notes:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the release notes need the tags and the history
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Write CHANGELOG.md
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changelog"
+          node scripts/release-notes.mjs --changelog "$RUNNER_TEMP/changelog/CHANGELOG.md" "$VERSION" "$(date -u +%F)"
+
+      # A release without a fragment, such as a Dependabot update, lists its
+      # commits. The break after @ keeps GitHub from notifying an account that
+      # has the same name.
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meta"
+          node scripts/release-notes.mjs "$RUNNER_TEMP/fragments.md"
+          {
+            if [[ -s "$RUNNER_TEMP/fragments.md" ]]; then
+              cat "$RUNNER_TEMP/fragments.md"
+            elif [[ -z "$(git tag --list 'v[0-9]*' --merged HEAD)" ]]; then
+              echo "First release."
+              echo
+            else
+              PREVIOUS=$(git describe --tags --abbrev=0 --match='v[0-9]*' HEAD)
+              echo "Changes since $PREVIOUS:"
+              echo
+              git log --no-merges --reverse --format='- %s (%h)' "$PREVIOUS..HEAD" | sed 's/@/@<!-- -->/g'
+              echo
+            fi
+            cat <<EOF
+          ## Install
+
+          Download \`Sleepky-$VERSION.zip\`, open it and move Sleepky to Applications. It needs macOS 15 or later and runs on Apple silicon and Intel.
+
+          The app is signed with a Developer ID. This release is a pre-release until Apple accepts it, usually within minutes, sometimes hours. Until then macOS blocks the app. The first start needs internet.
+
+          Built from commit $GITHUB_SHA. To verify the download: \`gh attestation verify Sleepky-$VERSION.zip --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF\`
+          EOF
+          } > "$RUNNER_TEMP/meta/release-notes.md"
+          cat "$RUNNER_TEMP/meta/release-notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/meta/release-notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: changelog
+          path: ${{ runner.temp }}/changelog/CHANGELOG.md
+          retention-days: 1
+          if-no-files-found: error
+
+  # Signs the app and submits it to Apple. There is no unsigned fallback.
+  # It runs on the self-hosted runner in the org runner group `signing`, which
+  # only listed workflows can use. That runner is a personal Mac, so the job
+  # uses only system tools, runs no code from the repository, and never starts
+  # the app: that would run next to the Sleepky its owner uses.
+  sign:
+    needs: [build, notes]
+    runs-on:
+      group: signing
+      labels: [self-hosted, macOS, ARM64, macos-signing]
+    timeout-minutes: 30
+    # Holds the signing secrets and allows only master.
+    environment: release-signing
+    defaults:
+      run:
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+    env:
+      PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      VERSION: ${{ needs.build.outputs.version }}
+      # Apple's "Developer ID Certification Authority G2" certificate from
+      # https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+      # (valid until 2031-09-17).
+      DEVELOPER_ID_G2_SHA256: f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+    steps:
+      - name: Mask the runner home directory
+        run: |
+          printf '::add-mask::%s\n' "${HOME//%/%25}"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-app
+          path: ${{ runner.temp }}/in
+
+      # The signature vouches for everything in the app, so refuse anything that
+      # the build does not normally put there.
+      - name: Unpack and check the app
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION '$VERSION' is not a plain x.y.z version."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/sign"
+          ditto -x -k "$RUNNER_TEMP/in/Sleepky-$VERSION.zip" "$RUNNER_TEMP/sign"
+          cd "$RUNNER_TEMP/sign"
+          LINKS=$(find . -type l)
+          if [[ -n "$LINKS" ]]; then
+            echo "::error::The app contains symlinks. Nothing was signed. $LINKS"
+            exit 1
+          fi
+          FILES=$(find . -type f | LC_ALL=C sort)
+          WANTED="./Sleepky.app/Contents/Info.plist
+          ./Sleepky.app/Contents/MacOS/Sleepky
+          ./Sleepky.app/Contents/Resources/AppIcon.icns
+          ./Sleepky.app/Contents/Resources/LICENSE
+          ./Sleepky.app/Contents/_CodeSignature/CodeResources"
+          if [[ "$FILES" != "$WANTED" ]]; then
+            echo "::error::The app has other files than expected. Nothing was signed."
+            diff <(echo "$WANTED") <(echo "$FILES") || true
+            exit 1
+          fi
+          check() {
+            local got
+            got=$(plutil -extract "$1" raw -o - Sleepky.app/Contents/Info.plist) || got=
+            if [[ "$got" != "$2" ]]; then
+              echo "::error::$1 is '$got', expected '$2'. Nothing was signed."
+              exit 1
+            fi
+          }
+          check CFBundleIdentifier com.valksor.sleepky
+          check CFBundleExecutable Sleepky
+          check CFBundleShortVersionString "$VERSION"
+
+      # There is no unsigned fallback: a missing secret fails the release.
+      - name: Check the signing secrets
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -n "$MACOS_CERT_P12" ]] || MISSING+=(MACOS_CERT_P12)
+          [[ -n "$MACOS_CERT_PASSWORD" ]] || MISSING+=(MACOS_CERT_PASSWORD)
+          [[ -n "$APPLE_API_KEY_P8" ]] || MISSING+=(APPLE_API_KEY_P8)
+          [[ -n "$APPLE_API_KEY_ID" ]] || MISSING+=(APPLE_API_KEY_ID)
+          [[ -n "$APPLE_API_ISSUER_ID" ]] || MISSING+=(APPLE_API_ISSUER_ID)
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing secrets in the release-signing environment: ${MISSING[*]}. The release needs all five to sign and notarize the app; see \"macOS signing\" in CONTRIBUTING.md."
+            exit 1
+          fi
+
+      # A temporary keychain holds the Developer ID certificate. Its random
+      # password lives only in this step's shell. The cleanup step deletes the
+      # keychain and restores the search list.
+      - name: Import the signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KC="$RUNNER_TEMP/signing.keychain-db"
+
+          # Save the current user search list (one path per line) for the
+          # cleanup step. Leave out this job's keychain path: a killed earlier
+          # run can leave it on the list, and cleanup must not put it back.
+          security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//' | { grep -vxF "$KC" || true; } > "$RUNNER_TEMP/keychains.saved"
+
+          KCPASS=$(openssl rand -hex 32)
+          security create-keychain -p "$KCPASS" "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+
+          # The Developer ID G2 intermediate, so the identity chains to Apple's root.
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          ACTUAL=$(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | cut -d ' ' -f 1)
+          if [[ "$ACTUAL" != "$DEVELOPER_ID_G2_SHA256" ]]; then
+            echo "::error::DeveloperIDG2CA.cer has SHA-256 $ACTUAL, expected the pinned $DEVELOPER_ID_G2_SHA256"
+            exit 1
+          fi
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KC"
+
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" "$KC" > /dev/null
+
+          # Put the temporary keychain on the search list, keeping the old entries.
+          OLD=()
+          while IFS= read -r line; do
+            if [[ -n "$line" ]]; then OLD+=("$line"); fi
+          done < "$RUNNER_TEMP/keychains.saved"
+          security list-keychains -d user -s "$KC" ${OLD[@]+"${OLD[@]}"}
+
+          # -v lists valid identities only. Exactly one Developer ID Application
+          # identity must be there.
+          security find-identity -v -p codesigning "$KC" > "$RUNNER_TEMP/identities.txt"
+          COUNT=$(grep -c '"Developer ID Application:' "$RUNNER_TEMP/identities.txt" || true)
+          if [[ "$COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one valid \"Developer ID Application\" identity in the certificate, found $COUNT. A count of 0 means the p12 holds no such identity, its certificate is expired or revoked, or its chain is not trusted (only Apple's Developer ID G2 intermediate is imported)."
+            exit 1
+          fi
+          IDENTITY=$(grep '"Developer ID Application:' "$RUNNER_TEMP/identities.txt" | awk '{print $2}')
+          if [[ ! "$IDENTITY" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::Could not read the SHA-1 hash of the Developer ID Application identity"
+            exit 1
+          fi
+          echo "IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      # Notarization needs the hardened runtime and a secure timestamp.
+      - name: Sign the app
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sign"
+          codesign --force --options runtime --timestamp --keychain "$RUNNER_TEMP/signing.keychain-db" --sign "$IDENTITY" Sleepky.app
+          mkdir -p "$RUNNER_TEMP/out"
+          ditto -c -k --norsrc --noextattr --keepParent Sleepky.app "$RUNNER_TEMP/out/Sleepky-$VERSION.zip"
+
+      # Checks the app from the finished zip, because that is what people get.
+      # Without --norsrc and --noextattr above, the zip can get ._ files, and those
+      # break the signature when a tool such as unzip unpacks it.
+      - name: Check the signed zip
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify"
+          unzip -q "$RUNNER_TEMP/out/Sleepky-$VERSION.zip" -d "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          codesign --verify --strict --verbose=2 Sleepky.app
+          # codesign -dv writes to stderr.
+          DETAILS=$(codesign -dv Sleepky.app 2>&1)
+          if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' <<< "$DETAILS"; then
+            echo "::error::The signed app does not have the hardened runtime flag."
+            exit 1
+          fi
+          TEAM=$(sed -n 's/^TeamIdentifier=//p' <<< "$DETAILS")
+          if [[ -z "$TEAM" || "$TEAM" == "not set" ]]; then
+            echo "::error::The signed app has no TeamIdentifier."
+            exit 1
+          fi
+          ENTITLEMENTS=$(codesign -d --entitlements - --xml Sleepky.app 2>/dev/null)
+          if [[ -n "$ENTITLEMENTS" ]]; then
+            echo "::error::The signed app has entitlements, and Sleepky needs none: $ENTITLEMENTS"
+            exit 1
+          fi
+
+      # Submits the zip and does not wait for the result, which can take hours.
+      # notarize.yml reads the submission id and waits.
+      - name: Submit the app for notarization
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$KEY"' EXIT
+          ZIP="$RUNNER_TEMP/out/Sleepky-$VERSION.zip"
+          RESULT="$RUNNER_TEMP/notary.json"
+          NOTARYTOOL=/Library/Developer/CommandLineTools/usr/bin/notarytool
+          if [[ ! -x "$NOTARYTOOL" ]]; then
+            echo "::error::$NOTARYTOOL not found. Install the Xcode Command Line Tools on the signing runner (xcode-select --install)."
+            exit 1
+          fi
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY"
+          if ! "$NOTARYTOOL" submit "$ZIP" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" --output-format json > "$RESULT"; then
+            echo "::error::notarytool submit failed. Output follows."
+            cat "$RESULT"
+            exit 1
+          fi
+          rm -f "$KEY"
+          if ! SUBMISSION_ID=$(plutil -extract id raw -o - "$RESULT") || [[ ! "$SUBMISSION_ID" =~ ^[0-9a-f-]{36}$ ]]; then
+            echo "::error::notarytool returned no valid submission id. Output follows."
+            cat "$RESULT"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/notary"
+          printf '%s\n' "$SUBMISSION_ID" > "$RUNNER_TEMP/notary/submission-id"
+          printf '%s\n' "$VERSION" > "$RUNNER_TEMP/notary/version"
+          echo "Submitted for notarization: $SUBMISSION_ID (v$VERSION). The Notarize release workflow waits for Apple's result."
+
+      # Runs on failure too, and must not fail when an earlier step stopped
+      # before it created these files.
+      - name: Clean up the keychain and key files
+        if: always()
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          if [[ -f "$RUNNER_TEMP/keychains.saved" ]]; then
+            OLD=()
+            while IFS= read -r line; do
+              if [[ -n "$line" ]]; then OLD+=("$line"); fi
+            done < "$RUNNER_TEMP/keychains.saved"
+            if [[ ${#OLD[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${OLD[@]}" || true
+            fi
+          fi
+          security delete-keychain "$KC" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/keychains.saved"
+          exit 0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-app
+          path: ${{ runner.temp }}/out/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notary-submission
+          path: ${{ runner.temp }}/notary/
+          # The limit for a re-run of notarize.yml, as CONTRIBUTING.md says.
+          retention-days: 3
+          if-no-files-found: error
+
+  # Only this job can create an attestation, and it runs no repository code.
+  attest:
+    needs: [sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-app
+          path: signed
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: signed/Sleepky-*.zip
+
+  # Holds the write token, so it runs no repository code.
+  release:
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+      TYPE: ${{ needs.build.outputs.type }}
+    steps:
+      # Never replace a file that people may already have.
+      - name: Stop if this version is already published
+        run: |
+          set -euo pipefail
+          PUBLISHED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -qxF "v$VERSION" <<< "$PUBLISHED"; then
+            echo "::error::v$VERSION is already published. Push a new commit to release a new version."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/meta
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-app
+          path: ${{ runner.temp }}/signed
+
+      # Outside the checkout: an artifact with a .git folder would otherwise run
+      # code with the write token in the next step.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: changelog
+          path: ${{ runner.temp }}/changelog
+
+      - name: Check the changelog file
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/changelog"
+          FOUND=$(find . -mindepth 1)
+          if [[ "$FOUND" != "./CHANGELOG.md" || ! -f CHANGELOG.md || -L CHANGELOG.md ]]; then
+            echo "::error::The changelog artifact must hold only the regular file CHANGELOG.md. Nothing was published."
+            exit 1
+          fi
+
+      # The bump goes to master before anything is published, so the tag points
+      # to a commit on the branch. If master has moved on, the push is refused
+      # and nothing is published. A re-run finds its own bump at the tip and
+      # uses it again. A push with this token starts no new workflow run.
+      - name: Commit and push the version
+        id: commit
+        run: |
+          set -euo pipefail
+          git fetch --depth=2 origin "refs/heads/$GITHUB_REF_NAME"
+          TIP=$(git rev-parse FETCH_HEAD)
+          PARENT=$(git rev-parse --verify --quiet "$TIP^" || true)
+          if [[ "$PARENT" == "$GITHUB_SHA" ]]; then
+            TIP_VERSION=$(git show "$TIP:Resources/Info.plist" | python3 -I -c 'import plistlib, sys; print(plistlib.loads(sys.stdin.buffer.read())["CFBundleShortVersionString"])')
+            if [[ "$TIP_VERSION" == "$VERSION" ]]; then
+              echo "The version $VERSION is already on $GITHUB_REF_NAME ($TIP)."
+              echo "sha=$TIP" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # From the signed app, so master gets what the sign job checked.
+          unzip -p "$RUNNER_TEMP/signed/Sleepky-$VERSION.zip" Sleepky.app/Contents/Info.plist > Resources/Info.plist
+          cp "$RUNNER_TEMP/changelog/CHANGELOG.md" CHANGELOG.md
+          git config user.email "action@github.com"
+          git config user.name "GitHub Action"
+          git add Resources/Info.plist CHANGELOG.md
+          git commit -m "Bump version to $VERSION ($TYPE)" -m "Release commit from the release workflow. It adds the section of this release to CHANGELOG.md."
+          if ! git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+            echo "::error::Could not push the version to $GITHUB_REF_NAME, probably because the branch moved on. Nothing was published. The newer push makes its own release."
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # gh uploads the zip to a draft first, so a release never appears without it.
+      - name: Publish the pre-release
+        env:
+          TARGET: ${{ steps.commit.outputs.sha }}
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP/signed/Sleepky-$VERSION.zip" --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "Sleepky $VERSION" --notes-file "$RUNNER_TEMP/meta/release-notes.md" --prerelease --latest=false

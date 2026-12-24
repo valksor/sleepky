@@ -1,0 +1,45 @@
+name: CI
+on:
+  pull_request:
+    branches: [master]
+  # release.yml calls this workflow before it releases a push to master.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the changelog check compares commits with the history
+          persist-credentials: false
+      - run: bash .github/scripts/lint-workflows.sh
+      - run: shellcheck scripts/*.sh .github/scripts/*.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+      # A push to master is checked from the commit it started from. A pull
+      # request leaves the value empty, and the check compares with master.
+      - run: make changelog
+        env:
+          CHANGELOG_SINCE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.event.before || '' }}
+
+  test:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make test
+      # release.yml builds the app itself.
+      - if: github.event_name == 'pull_request'
+        run: make build ARCHS="arm64 x86_64"
