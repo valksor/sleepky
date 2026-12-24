@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_branch == 'master' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/release.yml'
-    runs-on: macos-latest
+    runs-on: macos-arm
     timeout-minutes: 360
     environment: release-signing
     permissions:
