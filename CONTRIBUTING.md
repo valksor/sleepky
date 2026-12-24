@@ -47,4 +47,4 @@ A release fails until this setup exists:
 3. Add `valksor/sleepky/.github/workflows/release.yml@refs/heads/master` to the workflows that can use the org runner group `signing`.
 4. If a rule protects `master`, let GitHub Actions push to it. The release commits the new version there.
 
-The signing runner is a Mac that is also used for other work. For that reason the `sign` job runs no code from this repository and does not start the app. Pull requests must never run on it: keep the approval for all external contributors on, and do not give this repository another self-hosted runner.
+The signing runner is a Mac that is also used for other work. For that reason the `sign` job runs no code from this repository and does not start the app. Pushes to `master` run their tests, coverage and build on the same Mac, through the runner `macos-arm`. Pull requests must never run on it: their jobs use hosted runners. Keep the approval for all external contributors on, and do not approve a run that changes `runs-on`.

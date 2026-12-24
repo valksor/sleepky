@@ -1,2 +1,2 @@
 self-hosted-runner:
-  labels: [macos-signing]
+  labels: [macos-arm, macos-signing]

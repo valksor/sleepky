@@ -23,7 +23,7 @@ jobs:
   # This job runs repository code, so it has a read-only token and no secrets.
   build:
     needs: [test]
-    runs-on: macos-26
+    runs-on: macos-arm
     timeout-minutes: 15
     outputs:
       version: ${{ steps.bump.outputs.version }}
