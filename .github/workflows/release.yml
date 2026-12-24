@@ -149,11 +149,11 @@ jobs:
             cat <<EOF
           ## Install
 
-          Download \`Sleepky-$VERSION.zip\`, open it and move Sleepky to Applications. It needs macOS 15 or later and runs on Apple silicon and Intel.
+          Download \`Sleepky-$VERSION.dmg\`, open it and drag Sleepky to Applications. Eject the disk image, then open Sleepky from Applications. \`Sleepky-$VERSION.zip\` holds the same app without the disk image. Sleepky needs macOS 15 or later and runs on Apple silicon and Intel.
 
           The app is signed with a Developer ID. This release is a pre-release until Apple accepts it, usually within minutes, sometimes hours. Until then macOS blocks the app. The first start needs internet.
 
-          Built from commit $GITHUB_SHA. To verify the download: \`gh attestation verify Sleepky-$VERSION.zip --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF\`
+          Built from commit $GITHUB_SHA. To verify the download: \`gh attestation verify Sleepky-$VERSION.dmg --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF\`
           EOF
           } > "$RUNNER_TEMP/meta/release-notes.md"
           cat "$RUNNER_TEMP/meta/release-notes.md"
@@ -360,8 +360,80 @@ jobs:
             exit 1
           fi
 
-      # Submits the zip and does not wait for the result, which can take hours.
-      # notarize.yml reads the submission id and waits.
+      # The window of the image shows the app and a link to Applications, so
+      # people can drag one onto the other.
+      - name: Make the disk image
+        run: |
+          set -euo pipefail
+          DMG="$RUNNER_TEMP/out/Sleepky-$VERSION.dmg"
+          mkdir "$RUNNER_TEMP/dmg"
+          ditto --norsrc --noextattr "$RUNNER_TEMP/sign/Sleepky.app" "$RUNNER_TEMP/dmg/Sleepky.app"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          # This mounts a volume for a moment, and another program can keep it busy.
+          for TRY in 1 2 3; do
+            if hdiutil create -ov -volname Sleepky -srcfolder "$RUNNER_TEMP/dmg" -fs HFS+ -format UDZO "$DMG"; then break; fi
+            if [[ "$TRY" == 3 ]]; then
+              echo "::error::hdiutil could not create the disk image."
+              exit 1
+            fi
+            sleep 5
+          done
+          codesign --timestamp --keychain "$RUNNER_TEMP/signing.keychain-db" --sign "$IDENTITY" "$DMG"
+
+      # Only the image goes to Apple. Its approval also covers the app in the zip
+      # because the two apps are identical, so this step compares every byte.
+      - name: Check the disk image
+        run: |
+          set -euo pipefail
+          DMG="$RUNNER_TEMP/out/Sleepky-$VERSION.dmg"
+          MNT="$RUNNER_TEMP/mnt"
+          ZIP_APP="$RUNNER_TEMP/verify/Sleepky.app"
+          codesign --verify --strict --verbose=2 "$DMG"
+          # codesign -dvv writes to stderr. An ad hoc signature has no team and no timestamp.
+          DETAILS=$(codesign -dvv "$DMG" 2>&1)
+          TEAM=$(sed -n 's/^TeamIdentifier=//p' <<< "$DETAILS")
+          APP_TEAM=$(codesign -dvv "$ZIP_APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+          if [[ -z "$TEAM" || "$TEAM" == "not set" || "$TEAM" != "$APP_TEAM" ]]; then
+            echo "::error::The disk image has the TeamIdentifier '$TEAM', and the app has '$APP_TEAM'."
+            exit 1
+          fi
+          if ! grep -q '^Timestamp=' <<< "$DETAILS"; then
+            echo "::error::The signature of the disk image has no secure timestamp."
+            exit 1
+          fi
+
+          # Another program, such as Spotlight, can keep the volume busy for a moment.
+          detach() {
+            for _ in 1 2 3 4 5; do
+              if hdiutil detach "$MNT"; then return; fi
+              sleep 2
+            done
+            hdiutil detach -force "$MNT"
+          }
+          # A killed earlier run can leave its image mounted here.
+          hdiutil detach -force "$MNT" 2>/dev/null || true
+          mkdir -p "$MNT"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$DMG"
+          trap detach EXIT
+
+          FOUND=$(cd "$MNT" && find . -mindepth 1 -maxdepth 1 | LC_ALL=C sort)
+          if [[ "$FOUND" != $'./Applications\n./Sleepky.app' ]]; then
+            echo "::error::The disk image must hold only Sleepky.app and the Applications link. It holds: ${FOUND//$'\n'/ }"
+            exit 1
+          fi
+          LINK=$(readlink "$MNT/Applications" || true)
+          if [[ "$LINK" != "/Applications" ]]; then
+            echo "::error::Applications in the disk image links to '$LINK', expected '/Applications'."
+            exit 1
+          fi
+          codesign --verify --strict --verbose=2 "$MNT/Sleepky.app"
+          if ! diff -r "$ZIP_APP" "$MNT/Sleepky.app"; then
+            echo "::error::The app in the disk image differs from the app in the zip."
+            exit 1
+          fi
+
+      # Submits the disk image and does not wait for the result, which can take
+      # hours. notarize.yml reads the submission id and waits.
       - name: Submit the app for notarization
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -372,7 +444,7 @@ jobs:
           umask 077
           KEY="$RUNNER_TEMP/AuthKey.p8"
           trap 'rm -f "$KEY"' EXIT
-          ZIP="$RUNNER_TEMP/out/Sleepky-$VERSION.zip"
+          DMG="$RUNNER_TEMP/out/Sleepky-$VERSION.dmg"
           RESULT="$RUNNER_TEMP/notary.json"
           NOTARYTOOL=/Library/Developer/CommandLineTools/usr/bin/notarytool
           if [[ ! -x "$NOTARYTOOL" ]]; then
@@ -380,7 +452,7 @@ jobs:
             exit 1
           fi
           printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY"
-          if ! "$NOTARYTOOL" submit "$ZIP" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" --output-format json > "$RESULT"; then
+          if ! "$NOTARYTOOL" submit "$DMG" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" --output-format json > "$RESULT"; then
             echo "::error::notarytool submit failed. Output follows."
             cat "$RESULT"
             exit 1
@@ -398,9 +470,10 @@ jobs:
 
       # Runs on failure too, and must not fail when an earlier step stopped
       # before it created these files.
-      - name: Clean up the keychain and key files
+      - name: Clean up the disk image, keychain and key files
         if: always()
         run: |
+          hdiutil detach -force "$RUNNER_TEMP/mnt" 2>/dev/null || true
           KC="$RUNNER_TEMP/signing.keychain-db"
           if [[ -f "$RUNNER_TEMP/keychains.saved" ]]; then
             OLD=()
@@ -446,7 +519,9 @@ jobs:
           path: signed
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: signed/Sleepky-*.zip
+          subject-path: |
+            signed/Sleepky-*.dmg
+            signed/Sleepky-*.zip
 
   # Holds the write token, so it runs no repository code.
   release:
@@ -531,9 +606,9 @@ jobs:
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      # gh uploads the zip to a draft first, so a release never appears without it.
+      # gh uploads the files to a draft first, so a release never appears without them.
       - name: Publish the pre-release
         env:
           TARGET: ${{ steps.commit.outputs.sha }}
         run: |
-          gh release create "v$VERSION" "$RUNNER_TEMP/signed/Sleepky-$VERSION.zip" --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "Sleepky $VERSION" --notes-file "$RUNNER_TEMP/meta/release-notes.md" --prerelease --latest=false
+          gh release create "v$VERSION" "$RUNNER_TEMP/signed/Sleepky-$VERSION.dmg" "$RUNNER_TEMP/signed/Sleepky-$VERSION.zip" --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "Sleepky $VERSION" --notes-file "$RUNNER_TEMP/meta/release-notes.md" --prerelease --latest=false

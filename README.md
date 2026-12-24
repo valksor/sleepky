@@ -10,12 +10,14 @@ The trackpad and mouse keep working the whole time. Sleepky has no Dock icon, st
 
 ## Install
 
-Download `Sleepky-<version>.zip` from the [latest release](https://github.com/valksor/sleepky/releases/latest), open it and move Sleepky to Applications. You need macOS 15 or later. The first start needs internet, because macOS checks with Apple that the app is notarized. After that, Sleepky works offline.
+Download `Sleepky-<version>.dmg` from the [latest release](https://github.com/valksor/sleepky/releases/latest), open it and drag Sleepky to Applications. Eject the disk image, then open Sleepky from Applications. Every release also has the app as a `.zip` file, and releases up to 0.1.1 have only that.
+
+You need macOS 15 or later. The first start needs internet, because macOS checks with Apple that the app is notarized. After that, Sleepky works offline.
 
 GitHub builds the app, and our own Mac signs it. To check that the download comes from this repository's release workflow, use the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify Sleepky-<version>.zip --repo valksor/sleepky --signer-workflow valksor/sleepky/.github/workflows/release.yml --source-ref refs/heads/master
+gh attestation verify Sleepky-<version>.dmg --repo valksor/sleepky --signer-workflow valksor/sleepky/.github/workflows/release.yml --source-ref refs/heads/master
 ```
 
 ### Build it yourself
