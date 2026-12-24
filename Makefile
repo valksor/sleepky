@@ -13,6 +13,8 @@ build:
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp "$$($(SWIFT_BUILD) --show-bin-path)/Sleepky" $(APP)/Contents/MacOS/
+	# The debug entries hold the full build path, with the home folder of the Mac that builds.
+	strip -S $(APP)/Contents/MacOS/Sleepky
 	cp Resources/Info.plist $(APP)/Contents/
 	suffix=$$(scripts/build-suffix.sh) && \
 	version=$$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist) && \
