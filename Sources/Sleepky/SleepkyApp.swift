@@ -66,9 +66,12 @@ final class SleepkyApp: NSObject, NSApplicationDelegate {
         } onChange: { [weak self] in
             Task { @MainActor in self?.updateIcon() }
         }
-        statusItem.button?.image = NSImage(
-            systemSymbolName: isOff ? "lock.fill" : "keyboard",
-            accessibilityDescription: isOff ? "Sleepky, keyboard is off" : "Sleepky, keyboard is on")
+        let pillow = isOff ? nil : Bundle.main.image(forResource: "AppIcon")
+        pillow?.size = NSSize(width: 18, height: 18)
+        // The tests run without the app bundle, so they get the keyboard symbol.
+        let image = pillow ?? NSImage(systemSymbolName: isOff ? "lock.fill" : "keyboard", accessibilityDescription: nil)
+        image?.accessibilityDescription = isOff ? "Sleepky, keyboard is off" : "Sleepky, keyboard is on"
+        statusItem.button?.image = image
     }
 }
 

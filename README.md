@@ -2,7 +2,7 @@
 
 A menu bar switch that turns your Mac's keyboard off, so you can clean it without typing.
 
-1. Click the keyboard icon in the menu bar and switch **Keyboard** off. The icon changes to a lock.
+1. Click the pillow in the menu bar and switch **Keyboard** off. The icon changes to a lock.
 2. Clean the keys.
 3. Click the lock and switch **Keyboard** on.
 

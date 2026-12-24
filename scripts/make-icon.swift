@@ -1,4 +1,4 @@
-// Puts the artwork on a rounded tile. Usage: swift scripts/make-icon.swift ARTWORK.png OUTPUT.icns
+// Makes the app icon from transparent artwork. Usage: swift scripts/make-icon.swift ARTWORK.png OUTPUT.icns
 import AppKit
 
 guard CommandLine.arguments.count == 3, let artwork = NSImage(contentsOfFile: CommandLine.arguments[1]) else {
@@ -11,19 +11,8 @@ func draw(_ pixels: Int) -> Data {
         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    // All coordinates below are on a 1024-point canvas.
-    let scale = NSAffineTransform()
-    scale.scale(by: CGFloat(pixels) / 1024)
-    scale.concat()
-
-    let tile = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824), xRadius: 185, yRadius: 185)
-    // The background color at the edge of the artwork, so that the edge does not show.
-    NSColor(deviceRed: 253 / 255, green: 254 / 255, blue: 253 / 255, alpha: 1).setFill()
-    tile.fill()
-    tile.addClip()
     NSGraphicsContext.current!.imageInterpolation = .high
-    // The artwork reaches its own edges, so keep a margin.
-    artwork.draw(in: NSRect(x: 140, y: 140, width: 744, height: 744))
+    artwork.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
 
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
