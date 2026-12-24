@@ -6,6 +6,8 @@ A menu bar switch that turns your Mac's keyboard off, so you can clean it withou
 2. Clean the keys.
 3. Click the lock and switch **Keyboard** on.
 
+<img src="docs/panel.png" width="260" alt="The Sleepky panel with the Keyboard switch, About Sleepky and Quit Sleepky">
+
 The trackpad and mouse keep working the whole time. Sleepky has no Dock icon, stores no data and never uses the network.
 
 ## Install
