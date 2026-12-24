@@ -38,7 +38,9 @@ cd sleepky
 make install
 ```
 
-This builds the app, copies it to `/Applications` and opens it.
+This builds the app, copies it to `/Applications/Sleepky-dev.app` and opens it. It does not change a release in `/Applications/Sleepky.app`, and both can run at the same time. Sleepky-dev needs its own [permission](#permission).
+
+Before, `make install` wrote to `/Applications/Sleepky.app`. If you have such a build there, delete it or replace it with the release.
 
 ## Permission
 
@@ -51,7 +53,7 @@ macOS requires a permission for any app that blocks keys. The first time you swi
 
 This permission is powerful: an app that has it can read what you type and control other apps. Sleepky never reads which key you press. It checks only the kind of event and a marker on its own test event. The code that does this is in [`KeyBlock.swift`](Sources/Sleepky/KeyBlock.swift) and [`EventPolicy.swift`](Sources/Sleepky/EventPolicy.swift).
 
-If you build Sleepky without a signing certificate, macOS asks for the permission again after every rebuild. Remove the old Sleepky entry from the list first. To avoid this, sign with your own certificate:
+If you built the app yourself, allow **Sleepky-dev** in the list, even though its panel says Sleepky. Without a signing certificate, macOS asks for the permission again after every rebuild. Remove the old Sleepky-dev entry from the list first. To avoid this, sign with your own certificate:
 
 ```sh
 security find-identity -v -p codesigning
@@ -88,6 +90,7 @@ If the trackpad stops working while the keyboard is off, wait for the 10 minutes
 make test     # unit tests, no permission needed
 make coverage # unit tests with line coverage per file
 make build    # build/Sleepky.app
+make install  # /Applications/Sleepky-dev.app, next to the release
 make changelog # check the changelog, needs Node (version in .nvmrc)
 make icon     # rebuild the app icon from Resources/AppIcon.png
 ```

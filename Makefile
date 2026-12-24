@@ -1,4 +1,5 @@
 APP := build/Sleepky.app
+DEV_APP := build/Sleepky-dev.app
 
 # "-" signs ad hoc. macOS then asks for the permission again after each rebuild.
 # To keep the permission, set a certificate hash from: security find-identity -v -p codesigning
@@ -42,12 +43,22 @@ changelog:
 	node --test 'scripts/tests/*.test.ts'
 	node scripts/check-changelog.mjs
 
+# Installs next to the release. macOS ties the permission to the bundle ID and the signature, so a local build
+# with the ID of the release would break its permission. The own process name keeps pkill away from the release.
 install: build
-	-pkill -x -U "$$(id -u)" Sleepky
-	while pgrep -x -U "$$(id -u)" Sleepky >/dev/null; do sleep 0.1; done
-	ditto $(APP) /Applications/Sleepky.app
-	codesign --verify --strict /Applications/Sleepky.app
-	open /Applications/Sleepky.app
+	rm -rf $(DEV_APP)
+	ditto $(APP) $(DEV_APP)
+	mv $(DEV_APP)/Contents/MacOS/Sleepky $(DEV_APP)/Contents/MacOS/Sleepky-dev
+	plutil -replace CFBundleExecutable -string Sleepky-dev $(DEV_APP)/Contents/Info.plist
+	plutil -replace CFBundleIdentifier -string com.valksor.sleepky.dev $(DEV_APP)/Contents/Info.plist
+	plutil -replace CFBundleName -string Sleepky-dev $(DEV_APP)/Contents/Info.plist
+	codesign --force --options runtime --sign "$(SIGN_IDENTITY)" $(DEV_APP)
+	codesign --verify --strict $(DEV_APP)
+	-pkill -x -U "$$(id -u)" Sleepky-dev
+	while pgrep -x -U "$$(id -u)" Sleepky-dev >/dev/null; do sleep 0.1; done
+	ditto $(DEV_APP) /Applications/Sleepky-dev.app
+	codesign --verify --strict /Applications/Sleepky-dev.app
+	open /Applications/Sleepky-dev.app
 
 icon:
 	swift scripts/make-icon.swift Resources/AppIcon.png Resources/AppIcon.icns
