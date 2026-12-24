@@ -26,6 +26,12 @@ final class SleepkyApp: NSObject, NSApplicationDelegate {
         popover.animates = false
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
+        // .transient alone does not close the panel after a click in another app.
+        // This sees only mouse clicks, never keys.
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self] _ in
+            MainActor.assumeIsolated { self?.closePanelAfterClickOutside() }
+        }
         updateIcon()
     }
 
@@ -41,9 +47,16 @@ final class SleepkyApp: NSObject, NSApplicationDelegate {
     @objc private func togglePanel() {
         guard let button = statusItem.button, !popover.isShown else { return popover.performClose(nil) }
         keyboard.recheckPermission()
-        // Without this, a click in another app does not close the panel.
+        // Gives the panel the focus.
         NSApplication.shared.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    /// Leaves a click on the icon to `togglePanel()`. Otherwise the panel would close and open again at once.
+    private func closePanelAfterClickOutside() {
+        // NSMouseInRect, because `contains` leaves out the top edge of the screen, where the icon is.
+        if let icon = statusItem.button?.window?.frame, NSMouseInRect(NSEvent.mouseLocation, icon, false) { return }
+        popover.close()
     }
 
     /// macOS adds the icon, name, version and copyright from Info.plist.
