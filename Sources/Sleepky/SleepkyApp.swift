@@ -30,8 +30,11 @@ final class SleepkyApp: NSObject, NSApplicationDelegate {
     }
 
     /// Opening the app again is a way out when macOS has no room for the icon in the menu bar.
+    /// If the keyboard is already on, it shows the panel, so that something visible happens.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        let wasOff = keyboard.isOff
         keyboard.turnOn()
+        if !wasOff, !popover.isShown { togglePanel() }
         return false
     }
 

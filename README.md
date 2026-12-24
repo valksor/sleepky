@@ -12,7 +12,7 @@ The trackpad and mouse keep working the whole time. Sleepky has no Dock icon, st
 
 Download `Sleepky-<version>.dmg` from the [latest release](https://github.com/valksor/sleepky/releases/latest), open it and drag Sleepky to Applications. Eject the disk image, then open Sleepky from Applications. Every release also has the app as a `.zip` file, and releases up to 0.1.1 have only that.
 
-You need macOS 15 or later. The first start needs internet, because macOS checks with Apple that the app is notarized. After that, Sleepky works offline.
+You need macOS 15 or later. The first start needs internet, because macOS checks with Apple that the app is notarized. After that, Sleepky works offline. If you open Sleepky again while the keyboard is on, it shows its panel.
 
 GitHub builds the app, and our own Mac signs it. To check that the download comes from this repository's release workflow, use the [GitHub CLI](https://cli.github.com):
 
